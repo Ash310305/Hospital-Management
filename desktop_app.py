@@ -2,6 +2,7 @@ import json
 import re
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from calendar import month_name, monthrange
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -12,7 +13,7 @@ from typing import Any, get_args, get_origin
 from bson import ObjectId
 from pydantic import BaseModel, ValidationError
 
-from app import Treatment
+from app import MedicationItem, ProcedureItem, Treatment
 from db import get_database
 from identifiers import (
     PERSON_IDENTIFIERS,
@@ -37,6 +38,7 @@ COLORS = {
     "surface_light": "#172438",
     "surface_hover": "#1D2D43",
     "border": "#24344B",
+    "gridline": "#526781",
     "text": "#EFF5FC",
     "muted": "#8FA2B9",
     "input": "#F8FAFC",
@@ -48,6 +50,25 @@ COLORS = {
     "blue": "#8CB8FF",
     "purple": "#B8A0FF",
     "red": "#FF8191",
+}
+
+NESTED_LIST_INPUT_FIELDS = {
+    MedicationItem: (
+        "medicine_name",
+        "dosage",
+        "frequency",
+        "duration_days",
+        "route",
+        "instructions",
+    ),
+    ProcedureItem: (
+        "procedure_name",
+        "scheduled_date",
+        "performed_date",
+        "assigned_staff_ids",
+        "anesthesia_type",
+        "procedure_notes",
+    ),
 }
 
 
@@ -165,13 +186,47 @@ def format_field_value(value: Any) -> str:
     return str(value)
 
 
+def format_nested_list_value(item_type: type[BaseModel], values: list[Any]) -> str:
+    field_names = NESTED_LIST_INPUT_FIELDS[item_type]
+    lines = []
+    for item in values:
+        data = item.model_dump(mode="python") if isinstance(item, BaseModel) else item
+        if not isinstance(data, dict):
+            return format_field_value(values)
+        parts = []
+        for field_name in field_names:
+            value = data.get(field_name)
+            if isinstance(value, datetime):
+                value = value.date().isoformat() if value.time() == time.min else value.isoformat()
+            elif isinstance(value, list):
+                value = ", ".join(format_field_value(part) for part in value)
+            else:
+                value = format_field_value(value)
+            parts.append(value)
+        lines.append(" | ".join(parts))
+    return "\n".join(lines)
+
+
 def format_form_value(field: Any, value: Any, model: type[BaseModel]) -> str:
     if isinstance(value, datetime) and _unwrap_optional(field.annotation) is date:
         value = value.date()
-    if _unwrap_optional(field.annotation) is str and isinstance(value, list):
+    annotation = _unwrap_optional(field.annotation)
+    if annotation is str and isinstance(value, list):
         if any(isinstance(item, dict) for item in value):
             return format_legacy_immunization_history(value)
         return ", ".join(str(item) for item in value)
+    if get_origin(annotation) is list and isinstance(value, list):
+        item_type = get_args(annotation)[0] if get_args(annotation) else str
+        if item_type in NESTED_LIST_INPUT_FIELDS:
+            return format_nested_list_value(item_type, value)
+        if item_type in (str, int, float, time, date):
+            formatted = []
+            for item in value:
+                if isinstance(item, time):
+                    formatted.append(item.strftime("%I:%M %p"))
+                else:
+                    formatted.append(format_field_value(item))
+            return ", ".join(formatted)
     if isinstance(value, time) and _unwrap_optional(field.annotation) is time:
         return value.strftime("%I:%M %p")
     return format_field_value(value)
@@ -195,6 +250,56 @@ def parse_date_input(value: str) -> date:
         except ValueError:
             continue
     raise ValueError("Enter a valid date as YYYY-MM-DD or DD/MM/YYYY.")
+
+
+def parse_nested_list_input(value: str, item_type: type[BaseModel]) -> list[dict]:
+    field_names = NESTED_LIST_INPUT_FIELDS[item_type]
+    parsed = []
+    for line_number, line in enumerate(value.splitlines(), start=1):
+        if not line.strip():
+            continue
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) > len(field_names):
+            raise ValueError(
+                f"Line {line_number} has too many fields for a {item_type.__name__} entry."
+            )
+        item = {}
+        for field_name, part in zip(field_names, parts):
+            if not part:
+                continue
+            field = item_type.model_fields[field_name]
+            annotation = _unwrap_optional(field.annotation)
+            enum_class = _enum_type(field.annotation)
+            if field_name == "assigned_staff_ids":
+                item[field_name] = [
+                    staff_id.strip()
+                    for staff_id in re.split(r"[,;]", part)
+                    if staff_id.strip()
+                ]
+            elif enum_class is not None:
+                item[field_name] = next(
+                    (
+                        option
+                        for option in enum_class
+                        if str(option.value).casefold() == part.casefold()
+                        or option.name.casefold() == part.casefold()
+                    ),
+                    part,
+                )
+            elif annotation is datetime:
+                try:
+                    item[field_name] = datetime.fromisoformat(part)
+                except ValueError:
+                    item[field_name] = datetime.combine(
+                        parse_date_input(part),
+                        datetime.min.time(),
+                    )
+            elif annotation is date:
+                item[field_name] = parse_date_input(part)
+            else:
+                item[field_name] = part
+        parsed.append(item)
+    return parsed
 
 
 def shift_month(value: date, offset: int) -> date:
@@ -233,21 +338,42 @@ def validate_form_data(model: type[BaseModel], values: dict[str, Any]) -> BaseMo
             assert enum_class is not None
             cleaned[name] = enum_class(value)
         elif get_origin(annotation) is list:
+            item_type = get_args(annotation)[0] if get_args(annotation) else str
             try:
-                cleaned[name] = json.loads(value)
+                items = json.loads(value)
             except json.JSONDecodeError:
-                item_type = get_args(annotation)[0] if get_args(annotation) else str
-                if item_type is str:
-                    cleaned[name] = [
+                if item_type in NESTED_LIST_INPUT_FIELDS:
+                    items = parse_nested_list_input(value, item_type)
+                else:
+                    items = [
                         item.strip()
                         for item in re.split(r"[,;\n]", value)
                         if item.strip()
                     ]
-                else:
-                    raise ValueError(
-                        f"{name.replace('_', ' ').capitalize()} must be a valid JSON "
-                        "array containing correctly formatted values."
-                    )
+            if not isinstance(items, list):
+                items = [items]
+            if item_type in NESTED_LIST_INPUT_FIELDS:
+                cleaned[name] = items
+            elif item_type is str:
+                items = [str(item) for item in items]
+            elif item_type is time:
+                items = [
+                    item if isinstance(item, time) else parse_time_input(str(item))
+                    for item in items
+                ]
+            elif item_type is date:
+                items = [
+                    item if isinstance(item, date) else parse_date_input(str(item))
+                    for item in items
+                ]
+            elif item_type is int:
+                items = [
+                    int(item) if isinstance(item, str) else item
+                    for item in items
+                ]
+            elif item_type is float:
+                items = [float(item) for item in items]
+            cleaned[name] = items
         elif get_origin(annotation) is dict:
             try:
                 cleaned[name] = json.loads(value)
@@ -808,9 +934,24 @@ class RecordForm(tk.Toplevel):
                 format_form_value(field, current, self.resource.model),
             )
             self.inputs[name] = widget
+            item_type = get_args(base_type)[0] if get_args(base_type) else None
+            if item_type is MedicationItem:
+                hint = (
+                    "One medication per line: name | dosage | frequency | days | "
+                    "route | instructions."
+                )
+            elif item_type is ProcedureItem:
+                hint = (
+                    "One procedure per line: name | scheduled date | performed date | "
+                    "staff IDs | anesthesia | notes."
+                )
+            elif get_origin(base_type) is list:
+                hint = "Separate values with commas, semicolons, or new lines."
+            else:
+                hint = "Enter a valid JSON object."
             tk.Label(
                 row,
-                text="Enter JSON, or separate simple text values with commas or new lines.",
+                text=hint,
                 bg=COLORS["surface"],
                 fg=COLORS["muted"],
                 font=("Helvetica Neue", 9),
@@ -864,6 +1005,136 @@ class RecordForm(tk.Toplevel):
         self.destroy()
 
 
+class GridTable(tk.Frame):
+    HEADER_HEIGHT = 36
+    ROW_HEIGHT = 42
+
+    def __init__(self, parent: tk.Misc, columns: tuple[str, ...]):
+        super().__init__(parent, bg=COLORS["surface"])
+        self.columns = columns
+        self.rows: list[tuple[str, tuple[str, ...]]] = []
+        self.selected_id: str | None = None
+        self.body_font = tkfont.Font(self, family="Helvetica Neue", size=10)
+        self.heading_font = tkfont.Font(
+            self,
+            family="Helvetica Neue",
+            size=9,
+            weight="bold",
+        )
+        self.header_canvas = tk.Canvas(
+            self,
+            height=self.HEADER_HEIGHT,
+            bg=COLORS["surface_light"],
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.header_canvas.pack(fill="x")
+        self.body_canvas = tk.Canvas(
+            self,
+            bg=COLORS["surface"],
+            highlightthickness=0,
+            borderwidth=0,
+            takefocus=True,
+        )
+        self.body_canvas.pack(fill="both", expand=True)
+        self.header_canvas.bind("<Configure>", self._draw)
+        self.body_canvas.bind("<Configure>", self._draw)
+        self.body_canvas.bind("<Button-1>", self._select_row)
+        self.body_canvas.bind(
+            "<MouseWheel>",
+            lambda event: self.body_canvas.yview_scroll(
+                -int(event.delta / 120),
+                "units",
+            ),
+        )
+
+    def _draw(self, _event=None):
+        if not self.columns:
+            return
+
+        width = max(self.body_canvas.winfo_width(), self.winfo_width(), 1)
+        column_width = width / len(self.columns)
+        gridline = COLORS["gridline"]
+        self.header_canvas.delete("all")
+        for index, column in enumerate(self.columns):
+            left = index * column_width
+            right = (index + 1) * column_width
+            self.header_canvas.create_rectangle(
+                left,
+                0,
+                right,
+                self.HEADER_HEIGHT,
+                fill=COLORS["surface_light"],
+                outline=gridline,
+                width=1,
+            )
+            self.header_canvas.create_text(
+                (left + right) / 2,
+                self.HEADER_HEIGHT / 2,
+                text=column.replace("_", " ").upper(),
+                fill=COLORS["muted"],
+                font=self.heading_font,
+                anchor="center",
+            )
+
+        self.body_canvas.delete("all")
+        for row_index, (record_id, values) in enumerate(self.rows):
+            top = row_index * self.ROW_HEIGHT
+            bottom = top + self.ROW_HEIGHT
+            fill = "#25443F" if record_id == self.selected_id else COLORS["surface"]
+            for column_index in range(len(self.columns)):
+                left = column_index * column_width
+                right = (column_index + 1) * column_width
+                self.body_canvas.create_rectangle(
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    fill=fill,
+                    outline=gridline,
+                    width=1,
+                )
+                text = values[column_index] if column_index < len(values) else ""
+                available_width = max(right - left - 20, 1)
+                while text and self.body_font.measure(text) > available_width:
+                    text = text[:-1]
+                if text != values[column_index]:
+                    text = text.rstrip() + "…"
+                self.body_canvas.create_text(
+                    left + 10,
+                    (top + bottom) / 2,
+                    text=text,
+                    fill=COLORS["text"],
+                    font=self.body_font,
+                    anchor="w",
+                )
+
+        visible_height = self.body_canvas.winfo_height()
+        content_height = max(len(self.rows) * self.ROW_HEIGHT, visible_height)
+        self.body_canvas.configure(
+            scrollregion=(0, 0, width, content_height)
+        )
+
+    def set_rows(self, rows: list[tuple[str, list[str]]]):
+        self.rows = [(record_id, tuple(values)) for record_id, values in rows]
+        if self.selected_id not in {record_id for record_id, _values in self.rows}:
+            self.selected_id = None
+        self._draw()
+
+    def _select_row(self, event):
+        row_index = int(self.body_canvas.canvasy(event.y) // self.ROW_HEIGHT)
+        self.selected_id = (
+            self.rows[row_index][0] if row_index < len(self.rows) else None
+        )
+        self._draw()
+
+    def selection(self) -> tuple[str, ...]:
+        return (self.selected_id,) if self.selected_id is not None else ()
+
+    def yview(self, *args):
+        return self.body_canvas.yview(*args)
+
+
 class HospitalDesktopApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -884,28 +1155,6 @@ class HospitalDesktopApp:
     def _configure_style(self):
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure(
-            "Treeview",
-            background=COLORS["surface"],
-            fieldbackground=COLORS["surface"],
-            foreground=COLORS["text"],
-            borderwidth=0,
-            rowheight=42,
-            font=("Helvetica Neue", 10),
-        )
-        style.configure(
-            "Treeview.Heading",
-            background=COLORS["surface_light"],
-            foreground=COLORS["muted"],
-            borderwidth=0,
-            font=("Helvetica Neue", 9, "bold"),
-            padding=(12, 12),
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", "#25443F")],
-            foreground=[("selected", COLORS["text"])],
-        )
         style.configure(
             "TButton",
             background=COLORS["surface_light"],
@@ -1375,15 +1624,15 @@ class HospitalDesktopApp:
         ).pack(side="right")
 
         columns = resource.fields
-        self.tree = ttk.Treeview(table_card, columns=columns, show="headings", selectmode="browse")
-        for column in columns:
-            self.tree.heading(column, text=column.replace("_", " ").upper())
-            self.tree.column(column, width=145, minwidth=105, anchor="w", stretch=True)
+        self.tree = GridTable(table_card, columns)
         self.tree.pack(side="left", fill="both", expand=True, padx=(14, 0), pady=(0, 12))
         scrollbar = ttk.Scrollbar(table_card, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.body_canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y", padx=(0, 10), pady=(0, 12))
-        self.tree.bind("<Double-1>", lambda _event: self._edit_selected())
+        self.tree.body_canvas.bind(
+            "<Double-1>",
+            lambda _event: self._edit_selected(),
+        )
 
         actions = tk.Frame(self.content, bg=COLORS["background"])
         actions.pack(fill="x", pady=(14, 0))
@@ -1496,18 +1745,21 @@ class HospitalDesktopApp:
             if not query
             or any(query in str(record.get(field, "")).casefold() for field in self.current_resource.search_fields)
         ]
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        rows = []
         for record in filtered:
-            self.tree.insert(
-                "",
-                "end",
-                iid=record["id"],
-                values=[
-                    self._display_value(record.get(field))
-                    for field in self.current_resource.fields
-                ],
-            )
+            values = []
+            for field in self.current_resource.fields:
+                value = record.get(field)
+                model_field = self.current_resource.model.model_fields.get(field)
+                if model_field is not None:
+                    value = format_form_value(
+                        model_field,
+                        value,
+                        self.current_resource.model,
+                    )
+                values.append(self._display_value(value))
+            rows.append((record["id"], values))
+        self.tree.set_rows(rows)
         if hasattr(self, "table_count"):
             self.table_count.set(f"{len(filtered)} records")
 
