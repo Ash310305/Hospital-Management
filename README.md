@@ -37,6 +37,8 @@ Medical-record chronic conditions and immunization history are stored as plain
 text, not JSON. For example, immunization history can be entered as
 `Tetanus, 2024-03-10, Booster; Hepatitis B, 2022-07-15, Dose 3`. Existing array
 values are converted to readable text when those records are edited and saved.
+Prescription medicines and machines are also entered and stored as plain text;
+separate multiple entries with commas.
 
 For MongoDB Atlas, verify that the cluster is running, the URI is the current
 Atlas connection string, and the machine running the API is allowed in the
