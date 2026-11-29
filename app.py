@@ -9,6 +9,12 @@ from pydantic import BaseModel, Field
 from pymongo.errors import ServerSelectionTimeoutError
 
 from db import get_database
+from identifiers import (
+    PERSON_IDENTIFIERS,
+    ensure_person_identifiers,
+    next_person_identifier,
+    validate_person_references,
+)
 from models.appointments import Appointment
 from models.billing_info import Payment
 from models.doctor import Doctor
@@ -130,12 +136,33 @@ def model_to_mongo_dict(model: BaseModel) -> dict:
 
 
 def create_resource(collection_name: str, model: BaseModel) -> dict:
-    result = get_database()[collection_name].insert_one(model_to_mongo_dict(model))
-    return {"id": str(result.inserted_id), "message": f"{collection_name} record created"}
+    database = get_database()
+    payload = model_to_mongo_dict(model)
+    if any(
+        field in payload for field in ("patient_id", "doctor_id", "patient_list")
+    ):
+        for person_collection in PERSON_IDENTIFIERS:
+            ensure_person_identifiers(database, person_collection)
+        try:
+            validate_person_references(database, payload)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+    if collection_name in PERSON_IDENTIFIERS:
+        ensure_person_identifiers(database, collection_name)
+        field, _prefix = PERSON_IDENTIFIERS[collection_name]
+        payload[field] = next_person_identifier(database, collection_name)
+    result = database[collection_name].insert_one(payload)
+    response = {"id": str(result.inserted_id), "message": f"{collection_name} record created"}
+    if collection_name in PERSON_IDENTIFIERS:
+        response[field] = payload[field]
+    return response
 
 
 def list_resources(collection_name: str, query: dict, limit: int) -> list[dict]:
-    documents = get_database()[collection_name].find(query).limit(limit)
+    database = get_database()
+    if collection_name in PERSON_IDENTIFIERS:
+        ensure_person_identifiers(database, collection_name)
+    documents = database[collection_name].find(query).limit(limit)
     return [serialize_doc(document) for document in documents]
 
 
@@ -152,9 +179,27 @@ def replace_resource(
     resource_name: str,
     model: BaseModel,
 ) -> dict:
-    result = get_database()[collection_name].replace_one(
-        {"_id": parse_object_id(resource_id)},
-        model_to_mongo_dict(model),
+    database = get_database()
+    object_id = parse_object_id(resource_id)
+    payload = model_to_mongo_dict(model)
+    if any(
+        field in payload for field in ("patient_id", "doctor_id", "patient_list")
+    ):
+        for person_collection in PERSON_IDENTIFIERS:
+            ensure_person_identifiers(database, person_collection)
+        try:
+            validate_person_references(database, payload)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+    if collection_name in PERSON_IDENTIFIERS:
+        ensure_person_identifiers(database, collection_name)
+        field, _prefix = PERSON_IDENTIFIERS[collection_name]
+        existing = database[collection_name].find_one({"_id": object_id})
+        if existing is not None:
+            payload[field] = existing[field]
+    result = database[collection_name].replace_one(
+        {"_id": object_id},
+        payload,
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail=f"{resource_name} not found")
@@ -239,13 +284,32 @@ def delete_doctor(doctor_id: str):
 
 @app.post("/doctors/{doctor_id}/assign-patient/{patient_id}")
 def assign_patient_to_doctor(doctor_id: str, patient_id: str):
-    result = get_database().doctors.update_one(
-        {"_id": parse_object_id(doctor_id)},
-        {"$addToSet": {"patient_list": patient_id}},
+    database = get_database()
+    ensure_person_identifiers(database, "doctors")
+    ensure_person_identifiers(database, "patients")
+    doctor = database.doctors.find_one({"doctor_id": doctor_id})
+    if doctor is None:
+        try:
+            doctor = database.doctors.find_one({"_id": parse_object_id(doctor_id)})
+        except HTTPException:
+            doctor = None
+    patient = database.patients.find_one({"patient_id": patient_id})
+    if patient is None:
+        try:
+            patient = database.patients.find_one({"_id": parse_object_id(patient_id)})
+        except HTTPException:
+            patient = None
+    if doctor is None:
+        raise HTTPException(status_code=404, detail="Doctor not found")
+    if patient is None:
+        raise HTTPException(status_code=404, detail="Patient not found")
+    result = database.doctors.update_one(
+        {"_id": doctor["_id"]},
+        {"$addToSet": {"patient_list": patient["patient_id"]}},
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Doctor not found")
-    return {"message": "Patient assigned to doctor", "patient_id": patient_id}
+    return {"message": "Patient assigned to doctor", "patient_id": patient["patient_id"]}
 
 
 @app.post("/appointments", status_code=status.HTTP_201_CREATED)

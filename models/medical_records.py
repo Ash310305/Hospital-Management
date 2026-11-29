@@ -1,7 +1,26 @@
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field, field_validator
+
+
+def format_legacy_immunization_history(value: Any) -> Any:
+    if not isinstance(value, list):
+        return value
+    records = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            records.append(str(entry))
+            continue
+        details = []
+        for key, detail in entry.items():
+            if isinstance(detail, datetime):
+                detail = detail.date() if detail.time() == datetime.min.time() else detail
+            if isinstance(detail, date):
+                detail = detail.isoformat()
+            details.append(f"{key.replace('_', ' ')}: {detail}")
+        records.append(", ".join(details))
+    return "; ".join(records)
 
 
 class BloodGroup(str, Enum):
@@ -18,48 +37,40 @@ class BloodGroup(str, Enum):
 class PatientClinicalProfile(BaseModel):
     patient_id: str = Field(..., min_length=1, description="ID of the patient")
     blood_group: BloodGroup = Field(..., description="Patient blood group")
-    chronic_conditions: List[str] = Field(
-        default_factory=list, description="List of chronic medical conditions"
+    chronic_conditions: str = Field(
+        default="",
+        description="Chronic medical conditions as plain text, separated by commas",
     )
     height: int = Field(..., gt=0, description="Height in centimeters")
     weight: int = Field(..., gt=0, description="Weight in kilograms")
-    immunization_history: List[Dict[str, Any]] = Field(
-        default_factory=list, description="List of immunization records"
+    immunization_history: str = Field(
+        default="",
+        description="Immunization history as plain text",
     )
+
+    @field_validator("chronic_conditions", mode="before")
+    @classmethod
+    def normalize_chronic_conditions(cls, value):
+        """Convert legacy array values to a plain-text condition string."""
+        if isinstance(value, list):
+            return ", ".join(str(condition) for condition in value)
+        return value
 
     @field_validator("immunization_history", mode="before")
     @classmethod
-    def normalize_immunization_dates(cls, value):
-        """Normalize date values inside immunization entries if present."""
-        if not isinstance(value, list):
-            return value
-        normalized = []
-        for entry in value:
-            if isinstance(entry, dict):
-                item = dict(entry)
-                if isinstance(item.get("date"), datetime):
-                    item["date"] = item["date"].date()
-                normalized.append(item)
-            else:
-                normalized.append(entry)
-        return normalized
+    def normalize_immunization_history(cls, value):
+        """Convert legacy immunization arrays to readable plain text."""
+        return format_legacy_immunization_history(value)
 
     def to_mongo_dict(self) -> dict:
         """Convert model to a BSON-compatible dictionary for MongoDB insertion."""
-        serialized_immunizations = []
-        for entry in self.immunization_history:
-            item = dict(entry)
-            if isinstance(item.get("date"), date) and not isinstance(item.get("date"), datetime):
-                item["date"] = datetime.combine(item["date"], datetime.min.time())
-            serialized_immunizations.append(item)
-
         return {
             "patient_id": self.patient_id,
             "blood_group": self.blood_group.value,
             "chronic_conditions": self.chronic_conditions,
             "height": self.height,
             "weight": self.weight,
-            "immunization_history": serialized_immunizations,
+            "immunization_history": self.immunization_history,
             "updated_at": datetime.now(),
         }
 
@@ -71,17 +82,6 @@ class PatientClinicalProfile(BaseModel):
         parsed = dict(doc)
         parsed.pop("_id", None)
         parsed.pop("updated_at", None)
-        if isinstance(parsed.get("immunization_history"), list):
-            restored = []
-            for entry in parsed["immunization_history"]:
-                if isinstance(entry, dict):
-                    item = dict(entry)
-                    if isinstance(item.get("date"), datetime):
-                        item["date"] = item["date"].date()
-                    restored.append(item)
-                else:
-                    restored.append(entry)
-            parsed["immunization_history"] = restored
         return cls(**parsed)
 
 
@@ -90,13 +90,12 @@ if __name__ == "__main__":
     sample_profile = PatientClinicalProfile(
         patient_id="pat_101",
         blood_group=BloodGroup.O_POS,
-        chronic_conditions=["Hypertension", "Type 2 Diabetes"],
+        chronic_conditions="Hypertension, Type 2 Diabetes",
         height=175,
         weight=74,
-        immunization_history=[
-            {"vaccine": "Tetanus", "date": date(2024, 3, 10), "dose": "Booster"},
-            {"vaccine": "Hepatitis B", "date": "2022-07-15", "dose": "Dose 3"},
-        ],
+        immunization_history=(
+            "Tetanus, 2024-03-10, Booster; Hepatitis B, 2022-07-15, Dose 3"
+        ),
     )
 
     print("Validated Model:", sample_profile)

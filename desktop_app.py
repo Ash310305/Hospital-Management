@@ -14,10 +14,19 @@ from pydantic import BaseModel, ValidationError
 
 from app import Treatment
 from db import get_database
+from identifiers import (
+    PERSON_IDENTIFIERS,
+    ensure_person_identifiers,
+    next_person_identifier,
+    validate_person_references,
+)
 from models.appointments import Appointment
 from models.billing_info import Payment
 from models.doctor import Doctor
-from models.medical_records import PatientClinicalProfile
+from models.medical_records import (
+    PatientClinicalProfile,
+    format_legacy_immunization_history,
+)
 from models.patient import Patient
 from models.prescriptions import Treatment as Prescription
 
@@ -61,8 +70,8 @@ RESOURCES = (
         "Patient",
         "patients",
         Patient,
-        ("name", "age", "sex", "phone_number"),
-        ("name", "phone_number", "address"),
+        ("patient_id", "name", "age", "sex", "phone_number"),
+        ("patient_id", "name", "phone_number", "address"),
         "PT",
     ),
     Resource(
@@ -71,8 +80,8 @@ RESOURCES = (
         "Doctor",
         "doctors",
         Doctor,
-        ("name", "specialization", "sex", "visiting_time"),
-        ("name", "specialization", "college_name"),
+        ("doctor_id", "name", "specialization", "sex", "visiting_time"),
+        ("doctor_id", "name", "specialization", "college_name"),
         "DR",
     ),
     Resource(
@@ -159,6 +168,10 @@ def format_field_value(value: Any) -> str:
 def format_form_value(field: Any, value: Any, model: type[BaseModel]) -> str:
     if isinstance(value, datetime) and _unwrap_optional(field.annotation) is date:
         value = value.date()
+    if _unwrap_optional(field.annotation) is str and isinstance(value, list):
+        if any(isinstance(item, dict) for item in value):
+            return format_legacy_immunization_history(value)
+        return ", ".join(str(item) for item in value)
     if isinstance(value, time) and _unwrap_optional(field.annotation) is time:
         return value.strftime("%I:%M %p")
     return format_field_value(value)
@@ -211,7 +224,7 @@ def validate_form_data(model: type[BaseModel], values: dict[str, Any]) -> BaseMo
             elif field.default_factory is not None:
                 cleaned[name] = field.default_factory()
             else:
-                cleaned[name] = None
+                cleaned[name] = field.default
             continue
 
         annotation = _unwrap_optional(field.annotation)
@@ -1446,7 +1459,10 @@ class HospitalDesktopApp:
             return
 
         def fetch():
-            documents = get_database()[resource.collection].find().limit(500)
+            database = get_database()
+            if resource.collection in PERSON_IDENTIFIERS:
+                ensure_person_identifiers(database, resource.collection)
+            documents = database[resource.collection].find().limit(500)
             return [self._serialize_document(document) for document in documents]
 
         def display(records):
@@ -1516,12 +1532,31 @@ class HospitalDesktopApp:
         model = dialog.result
 
         def create():
+            database = get_database()
             payload = record_to_mongo(model)
-            result = get_database()[resource.collection].insert_one(payload)
-            return result.inserted_id
+            if any(
+                field in payload
+                for field in ("patient_id", "doctor_id", "patient_list")
+            ):
+                for person_collection in PERSON_IDENTIFIERS:
+                    ensure_person_identifiers(database, person_collection)
+                validate_person_references(database, payload)
+            if resource.collection in PERSON_IDENTIFIERS:
+                ensure_person_identifiers(database, resource.collection)
+                field, _prefix = PERSON_IDENTIFIERS[resource.collection]
+                payload[field] = next_person_identifier(database, resource.collection)
+            result = database[resource.collection].insert_one(payload)
+            public_id = (
+                payload.get(PERSON_IDENTIFIERS[resource.collection][0])
+                if resource.collection in PERSON_IDENTIFIERS
+                else None
+            )
+            return result.inserted_id, public_id
 
-        def created(_record_id):
-            self.status_var.set(f"{resource.singular} created")
+        def created(_result):
+            _record_id, public_id = _result
+            identifier = f" ({public_id})" if public_id else ""
+            self.status_var.set(f"{resource.singular}{identifier} created")
             self._load_records()
             self._refresh_counts()
 
@@ -1540,9 +1575,21 @@ class HospitalDesktopApp:
         record_id = record["id"]
 
         def update():
-            result = get_database()[resource.collection].replace_one(
+            database = get_database()
+            payload = record_to_mongo(model)
+            if any(
+                field in payload
+                for field in ("patient_id", "doctor_id", "patient_list")
+            ):
+                for person_collection in PERSON_IDENTIFIERS:
+                    ensure_person_identifiers(database, person_collection)
+                validate_person_references(database, payload)
+            if resource.collection in PERSON_IDENTIFIERS:
+                field, _prefix = PERSON_IDENTIFIERS[resource.collection]
+                payload[field] = record[field]
+            result = database[resource.collection].replace_one(
                 {"_id": ObjectId(record_id)},
-                record_to_mongo(model),
+                payload,
             )
             if result.matched_count == 0:
                 raise LookupError(f"{resource.singular} was not found.")
